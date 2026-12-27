@@ -19,7 +19,7 @@ type Options = {
   changed(): void;
   client?: (token: string, botId: string) => Pick<DiscordClient, "request" | "gateway">;
 };
-type Publication = { destination: string; body?: string; attachment?: AttachmentInput; buttons?: string[][]; thread?: { name: string } };
+type Publication = { destination: string; body?: string; attachment?: AttachmentInput; buttons?: string[][]; thread?: { name: string }; close?: boolean };
 type Candidate = {
   source: DiscordSource;
   body: string;
@@ -97,6 +97,22 @@ function threadOutcome(result: ReturnType<typeof published>, thread: string, exi
   return report(structuredContent.status === "uncertain" ?
     "The thread may have been started; no message was posted. Check the channel. Calling again with thread reuses a thread this bot started." :
     text + " No thread was started.");
+}
+
+type ThreadClose = "closed" | "open" | "unconfirmed";
+
+// Without an outcome for a published post, the call replayed an earlier publication and left the thread alone.
+function closeOutcome(result: ReturnType<typeof published>, close?: ThreadClose) {
+  const { structuredContent } = result;
+  const report = (note: string) => ({ ...result,
+    content: [{ type: "text" as const, text: result.content[0].text.replace(/\.?$/, ". ") + note }] });
+  if (structuredContent.status !== "published") return report("The thread was not closed.");
+  if (!close) return report("Closing was not repeated and its earlier outcome is unknown. Do not resend.");
+  if (close === "closed") {
+    return { ...report("The thread is closed; a new message reopens it."), structuredContent: { ...structuredContent, closed: true } };
+  }
+  return { ...report((close === "open" ? "The thread was not closed" : "Closing the thread is unconfirmed; check Discord") +
+    ". The message is published: do not resend it."), structuredContent: { ...structuredContent, closed: false }, isError: true };
 }
 
 // One instance per assignment and policy revision. A replacement always identifies
@@ -436,6 +452,17 @@ export class DiscordRuntime {
     }
   }
 
+  // Archiving is reversible and leaves the thread unlocked, so it needs no durable intent. Never retried.
+  async #closeThread(channelId: string, signal: AbortSignal, check: () => void): Promise<ThreadClose> {
+    try {
+      const channel = discordConversation(await this.#request("PATCH", "/channels/" + channelId,
+        { signal, fence: check, body: { archived: true } }));
+      return channel?.channelId === channelId && channel.archived ? "closed" : "unconfirmed";
+    } catch (error) {
+      return error instanceof DiscordError && !error.uncertain ? "open" : "unconfirmed";
+    }
+  }
+
   publish(tx: ReplyTransaction, ctx: ExtensionContext, toolCallId: string, params: Publication, signal?: AbortSignal) {
     return this.#track(this.#publish(tx, ctx, toolCallId, params, signal));
   }
@@ -444,7 +471,7 @@ export class DiscordRuntime {
     const { b } = this;
     if (!this.live() || !this.#config.writesEnabled || !b.file || b.id !== ctx.sessionManager.getSessionId() ||
       b.file !== ctx.sessionManager.getSessionFile() || (params.attachment && !this.#config.uploadsEnabled)) return tx.reject("not_authorized");
-    const { body = "", buttons, attachment, thread } = params;
+    const { body = "", buttons, attachment, thread, close } = params;
     const anchor = thread && discordThreadAnchor(b.state!, params.destination);
     if (thread && !anchor) {
       return tx.reject("destination_rejected", "thread needs the exact Reply reference of an accepted request from an authorized person in a server channel, outside any thread.");
@@ -485,6 +512,10 @@ export class DiscordRuntime {
     if (!access || (!anchor && (!access.canSend || (target.messageId && !access.canReadHistory) || (needsAttach && !access.canAttach)))) {
       return tx.reject("destination_rejected");
     }
+    // With thread, ownership is verified on the existing or newly created thread instead.
+    if (close && !anchor && !access.ownThread) {
+      return tx.reject("destination_rejected", "close needs a destination in a thread this bot started. Nothing was sent; send without close.");
+    }
     // Standalone authority from a thread record also requires Discord to name this bot as its owner.
     const config = this.#config;
     if (!anchor && !access.ownThread && !config.channels.some(c => c.channelId === target.channelId) &&
@@ -507,8 +538,8 @@ export class DiscordRuntime {
     const outcome = (result: ReturnType<typeof published>) =>
       anchor ? threadOutcome(result, discordReference(target), threadExists, creating) : result;
     const reserved = await tx.reserve(b, intent, check, failure, body, upload?.bytes);
-    if (reserved) return outcome(reserved);
-    return outcome(await tx.submit(b, intent, () => b.coordinator.bound(b) && !b.blocked, check, async () => {
+    if (reserved) return close ? closeOutcome(outcome(reserved)) : outcome(reserved);
+    const result = outcome(await tx.submit(b, intent, () => b.coordinator.bound(b) && !b.blocked, check, async () => {
       if (anchor && !threadExists) {
         creating = true;
         const opened = discordConversation(await this.#request("POST",
@@ -532,5 +563,8 @@ export class DiscordRuntime {
       return !this.live() || signal.aborted ? failure() : "write_rejected";
     }, result => ({ ...intent, status: "published", publishedAt: new Date().toISOString(), result }),
       (result, registered) => published(discordReference(result), registered)));
+    if (!close) return result;
+    return closeOutcome(result, result.structuredContent.status === "published" ?
+      await this.#closeThread(target.channelId, signal, check) : undefined);
   }
 }

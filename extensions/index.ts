@@ -24,12 +24,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   pi.registerTool({
     name: "bot_send",
     label: "Send to conversation",
-    description: "Publish to an authorized conversation. GitHub accepts text only. Telegram, Discord and Slack also support buttons and attachments. Discord can also start a thread on a request.",
+    description: "Publish to an authorized conversation. GitHub accepts text only. Telegram, Discord and Slack also support buttons and attachments. Discord can also start a thread on a request and close threads it started.",
     promptSnippet: "Send messages, offer interactive buttons and share files.",
     promptGuidelines: [
       "Reply with bot_send using the accepted message’s exact Reply reference, Reply field or GitHub URL. Never substitute a quoted URL, reaction reference, display name or inferred destination. Never strip message IDs. For standalone posts, copy a valid destination from current configuration, an accepted message or a registered publication. Slack file receipts are not destinations.",
       "For bot_send choices use concise labels, e.g. buttons: [[\"Minimal fix\", \"Refactor\"], [\"Explain alternatives\"]]. Explain tradeoffs in the body. Omit your own literal bot handle.",
       "To answer a Discord server request in a thread, when asked or when a longer exchange would crowd the channel, call bot_send with that request's exact Reply reference and thread: {name}. Send later updates to the returned thread reference. If the thread exists but the post failed, call bot_send again with the same destination and thread.",
+      "When the work in a Discord thread you started is complete, call bot_send with the final message and close: true. If it was published but not closed, do not resend it.",
       "Prefer one complete bot_send response. Attach files only with explicit disclosure permission for this recipient. Never create uploads in Pi profile/session storage.",
       "Use bot_send directly or expose its Code Mode result with text(await tools.bot_send(args)). Script completion does not confirm publication. Even a tool error can accompany publication. Never automatically resend or switch formats after an uncertain send.",
     ],
@@ -58,6 +59,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       }
       if ("thread" in params && !(discord && params.thread && validDiscordThreadName(params.thread.name))) {
         return reject("invalid_request", "thread is only for Discord and needs a nonblank name of at most 100 characters. Elsewhere, use the exact reply reference.");
+      }
+      if (params.close && !discord) {
+        return reject("invalid_request", "close is only for Discord threads this bot started. Nothing was sent; send without it.");
       }
       if (attachment) {
         if ((!telegram && !discord && !slack) || !Object.hasOwn(params, "attachment") || !Object.hasOwn(attachment, "path") || !attachment.path.trim() ||

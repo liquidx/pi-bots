@@ -28,6 +28,7 @@ export const sendParameters = Type.Object({
   thread: Type.Optional(Type.Object({
     name: Type.String({ minLength: 1, maxLength: 100, description: "Thread title." }),
   }, { additionalProperties: false, description: "Discord only. Start a public thread on the request message and post inside it. destination must be that request's exact Reply reference in a server text or announcement channel. A thread this bot already started on it is reused and keeps its name." })),
+  close: Type.Optional(Type.Boolean({ description: "Discord only. After posting, archive the thread without locking it; a new message reopens it. The post must be in a thread this bot started." })),
 }, { additionalProperties: false });
 const replyFailureReason = Type.Union([
   Type.Literal("not_authorized"), Type.Literal("authority_changed"), Type.Literal("invalid_request"),
@@ -101,7 +102,7 @@ function slackResultReference(result: SlackMessageTarget | SlackFileTarget) {
 }
 
 export const sendOutput = Type.Union([
-  Type.Object({ status: Type.Literal("published"), reference: Type.String(), registered: Type.Boolean(), thread: Type.Optional(Type.String()) }),
+  Type.Object({ status: Type.Literal("published"), reference: Type.String(), registered: Type.Boolean(), thread: Type.Optional(Type.String()), closed: Type.Optional(Type.Boolean()) }),
   Type.Object({ status: Type.Literal("failed"), reason: replyFailureReason }),
   Type.Object({ status: Type.Literal("uncertain") }),
 ]);

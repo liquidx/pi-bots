@@ -102,9 +102,30 @@ bot_send({
 
 Other providers have no `thread` field. A Slack reply reference already [starts or continues its thread](slack.md#slack-destinations), Telegram topics have their own [destinations and permissions](telegram.md#telegram-destinations), and GitHub replies follow the [conversation URL](github.md#github-destinations).
 
+### Closing threads
+
+The agent can post a final message in a thread this bot started and close it:
+
+```js
+bot_send({
+  destination: "discord:<bot-id>:<thread-id>", // or an exact Reply reference from that thread
+  close: true,
+  body: "Done: both failures are fixed."
+})
+```
+
+- The message is posted first, then the thread is archived. It is not locked or deleted: a later message from a person or `bot_send` reopens it, under the same authorization as before.
+- `destination` must be authorized for this session and Discord must name the bot as the thread's owner. Otherwise, including for channels, DMs and other people's threads, nothing is sent. `close` can accompany [`thread`](#starting-threads).
+- The thread's owner needs only **Send Messages in Threads** to archive it, not **Manage Threads**.
+- The result has `closed: true` only when Discord confirms it. With `closed: false` the message was published but the thread was not, or may not have been, closed. **Do not resend it.** Nothing retries automatically; close the thread in Discord if needed. It can also archive on its own after inactivity.
+- If publication fails or is uncertain, the thread is left alone. Repeating a tool call never archives again.
+- Discord does not allow new reactions in an archived thread, so a delivery 👀 still pending at closing time fails. Close after a final answer, not while a button choice is pending.
+
+Other providers have no `close` field. Slack threads have no archived state, DMs have no threads, Pi Bots starts no Telegram forum topics to close (closing one also blocks ordinary members), and closing a GitHub issue or pull request resolves work, not a conversation view.
+
 ### Native limits
 
-- One publication, not a sequence of posts (plus the thread itself when `thread` starts one). Up to 2,000 UTF-16 code units go inline. Longer responses use a short notice and the complete UTF-8 Markdown file. This requires native attachment permission but does not grant local file access.
+- One publication, not a sequence of posts (plus the thread itself when `thread` starts one, and archiving it with `close`). Up to 2,000 UTF-16 code units go inline. Longer responses use a short notice and the complete UTF-8 Markdown file. This requires native attachment permission but does not grant local file access.
 - One authorized local file can accompany the body as a document, not a photo. Pi Bots limits each file to 20 MiB and the encoded request, including generated Markdown and multipart overhead, to 25 MiB. Discord may enforce lower limits. Files are not silently dropped to make a post fit.
 - Up to five rows of five buttons, with labels up to 80 characters each.
 

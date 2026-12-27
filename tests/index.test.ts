@@ -3265,6 +3265,9 @@ test("bot_send uses exact direct and nested keys, saves intent before mutation, 
   const githubThread = await s.execute({ ...valid, thread: { name: "Topic" } });
   assert.deepEqual(githubThread.structuredContent, { status: "failed", reason: "invalid_request" });
   assert.match((githubThread.content[0] as { text: string }).text, /only for Discord/);
+  const githubClose = await s.execute({ ...valid, close: true });
+  assert.deepEqual(githubClose.structuredContent, { status: "failed", reason: "invalid_request" });
+  assert.match((githubClose.content[0] as { text: string }).text, /close is only for Discord/);
   assert.equal(calls, 0);
   const first = s.reply("parent/0");
   try {
