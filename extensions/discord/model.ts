@@ -213,6 +213,40 @@ function discordOriginal(state: ProviderState, target: DiscordMessageTarget, ass
     record.source.target.channelId === target.channelId ? record : undefined;
 }
 
+export function validDiscordThreadName(name: unknown): name is string {
+  return nonempty(name) && !!name.trim() && [...name].length <= 100 && !/[\p{Cc}\p{Cs}]/u.test(name);
+}
+
+// A thread started from a message shares that message's ID. Only a still-authorized human request
+// in a server channel can anchor one.
+function discordThreadRequest(state: ProviderState, messageId: string, config: DiscordConfig) {
+  const record = state.messages["discord:" + config.botId + ":message:" + messageId];
+  const source = record?.source;
+  return source?.provider === "discord" && source.kind === "message" && record.status !== "discarded" &&
+    !source.senderBot && source.guildId && !source.publicParentId && source.assignmentId === config.assignmentId &&
+    source.target.channelId !== messageId && matchesDiscordDelivery(source, config) ? source : undefined;
+}
+
+export function discordThreadAnchor(state: ProviderState, destination: string): DiscordMessageTarget | undefined {
+  const config = state.discord?.config;
+  const messageId = destination.split(":")[3];
+  const target = config && messageId ? discordThreadRequest(state, messageId, config)?.target : undefined;
+  return target && discordReference(target) === destination ? target : undefined;
+}
+
+// The registered first post is the durable evidence of a thread this assignment posted into.
+// Removing the parent grant removes the request's authority and therefore the thread's.
+function discordStartedThread(state: ProviderState, channelId: string, config: DiscordConfig) {
+  return !!discordThreadRequest(state, channelId, config) && Object.values(state.replies).some(reply =>
+    reply.provider === "discord" && reply.status === "published" && reply.assignmentId === config.assignmentId &&
+    reply.target.botId === config.botId && reply.target.channelId === channelId && reply.target.messageId === undefined);
+}
+
+export function discordAcceptedIn(state: ProviderState, channelId: string, config: DiscordConfig) {
+  return Object.values(state.messages).some(({ source }) => source.provider === "discord" &&
+    source.target.channelId === channelId && matchesDiscordDelivery(source, config));
+}
+
 export function resolveDiscordDestination(state: ProviderState, destination: string): DiscordTarget | undefined {
   const config = state.discord?.config;
   if (!config) return;
@@ -220,18 +254,19 @@ export function resolveDiscordDestination(state: ProviderState, destination: str
   const target = { botId, channelId, ...(messageId && { messageId }) };
   if (provider !== "discord" || botId !== config.botId || !validTarget(target) || discordReference(target) !== destination) return;
   const explicit = config.channels.some(c => c.channelId === channelId);
-  if (!messageId) return explicit ? target : undefined;
+  if (!messageId) return explicit || discordStartedThread(state, channelId, config) ? target : undefined;
   const original = discordOriginal(state, { ...target, messageId }, config.assignmentId);
   if (original?.source.provider === "discord" && original.status !== "discarded" && matchesDiscordDelivery(original.source, config)) return target;
   if (discordPublication(state, { ...target, messageId }, config.assignmentId) && (explicit ||
-    Object.values(state.messages).some(({ source }) => source.provider === "discord" && source.target.channelId === channelId &&
-      matchesDiscordDelivery(source, config)))) return target;
+    discordAcceptedIn(state, channelId, config) || discordStartedThread(state, channelId, config))) return target;
 }
 
 export function authorizedDiscordIntent(state: ProviderState, reply: DiscordReply) {
   const config = state.discord?.config;
   return state.discord?.active && config?.writesEnabled && config.assignmentId === reply.assignmentId &&
-    (!reply.attachment || config.uploadsEnabled) && !!resolveDiscordDestination(state, discordReference(reply.target));
+    (!reply.attachment || config.uploadsEnabled) && (!!resolveDiscordDestination(state, discordReference(reply.target)) ||
+      // The first post into a thread is reserved before the thread exists.
+      (reply.target.messageId === undefined && !!discordThreadRequest(state, reply.target.channelId, config)));
 }
 
 export function validateDiscordRecord(record: Record<string, unknown>, source: DiscordSource, state: ProviderState) {

@@ -25,6 +25,9 @@ export const sendParameters = Type.Object({
   body: Type.Optional(Type.String({ description: "Nonblank Markdown unless attaching a file. GitHub and Telegram text up to 256 KiB UTF-8. Automatic Markdown file above 32,768 code points on Telegram or 2,000 UTF-16 units on Discord (requires attachment permission). Telegram upload captions are plain text up to 1024 UTF-16 units. Slack allows 3,000 characters after escaping. For longer Slack text use an authorized document." })),
   attachment: Type.Optional(attachment),
   buttons: Type.Optional(buttons),
+  thread: Type.Optional(Type.Object({
+    name: Type.String({ minLength: 1, maxLength: 100, description: "Thread title." }),
+  }, { additionalProperties: false, description: "Discord only. Start a public thread on the request message and post inside it. destination must be that request's exact Reply reference in a server text or announcement channel. A thread this bot already started on it is reused and keeps its name." })),
 }, { additionalProperties: false });
 const replyFailureReason = Type.Union([
   Type.Literal("not_authorized"), Type.Literal("authority_changed"), Type.Literal("invalid_request"),
@@ -98,7 +101,7 @@ function slackResultReference(result: SlackMessageTarget | SlackFileTarget) {
 }
 
 export const sendOutput = Type.Union([
-  Type.Object({ status: Type.Literal("published"), reference: Type.String(), registered: Type.Boolean() }),
+  Type.Object({ status: Type.Literal("published"), reference: Type.String(), registered: Type.Boolean(), thread: Type.Optional(Type.String()) }),
   Type.Object({ status: Type.Literal("failed"), reason: replyFailureReason }),
   Type.Object({ status: Type.Literal("uncertain") }),
 ]);

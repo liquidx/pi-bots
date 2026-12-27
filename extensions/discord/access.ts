@@ -11,6 +11,7 @@ export type DiscordConversation = {
   recipientId?: string;
   archived?: boolean;
   locked?: boolean;
+  ownerId?: string;
 };
 export type DiscordAccess = DiscordGrant & {
   recipientId?: string;
@@ -19,6 +20,9 @@ export type DiscordAccess = DiscordGrant & {
   canReadHistory: boolean;
   canAttach: boolean;
   canReact: boolean;
+  /** Present when the bot can start a public thread here and post in it. */
+  startThread?: { canAttach: boolean };
+  ownThread?: true;
 };
 
 // Guild list responses may omit guild_id. Never infer it from a local grant.
@@ -38,7 +42,8 @@ export function discordConversation(raw: unknown, listedGuild?: string): Discord
   if (type === 10 || type === 11 || type === 12) {
     const meta = raw.thread_metadata;
     if (!parentId || !object(meta) || typeof meta.archived !== "boolean" || typeof meta.locked !== "boolean") return;
-    return { channelId, guildId, type, name, parentId, archived: meta.archived, locked: meta.locked };
+    return { channelId, guildId, type, name, parentId, archived: meta.archived, locked: meta.locked,
+      ...(isDiscordSnowflake(raw.owner_id) && { ownerId: raw.owner_id }) };
   }
   if (type === 0 || type === 5 || type === 15 || type === 16 || (type === 4 && parentId == null)) {
     return { channelId, guildId, type, name, ...(parentId && { parentId }) };
@@ -82,6 +87,9 @@ export async function discordAccess(get: Get, config: Pick<DiscordConfig, "botId
   const messages = type !== 15 && type !== 16; // Forum/media parents hold threads, not messages.
   const canReadHistory = messages && has(16n);
   const canSend = messages && (thread ? has(38n) && (!channel.locked || (!channel.archived && has(34n))) : has(11n));
+  // CREATE_PUBLIC_THREADS and SEND_MESSAGES_IN_THREADS on a text or announcement channel.
+  const startThread = (type === 0 || type === 5) && canReadHistory && has(35n) && has(38n) ? { canAttach: has(15n) } : undefined;
   return { channelId, guildId, mode, ...(publicParentId && { publicParentId }), canReadHistory, canSend,
-    canAttach: canSend && has(15n), canReact: canReadHistory && !channel.archived && has(6n) };
+    canAttach: canSend && has(15n), canReact: canReadHistory && !channel.archived && has(6n),
+    ...(startThread && { startThread }), ...(thread && channel.ownerId === botId && { ownThread: true as const }) };
 }

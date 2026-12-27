@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { DiscordClient, DiscordError } from "../extensions/discord/discord.ts";
-import { discordButtonId, type DiscordRecord } from "../extensions/discord/model.ts";
+import { discordButtonId, resolveDiscordDestination, type DiscordGrant, type DiscordRecord } from "../extensions/discord/model.ts";
 import { DiscordRuntime } from "../extensions/discord/runtime.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
@@ -25,7 +25,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function fixture(t: TestContext, { writesEnabled = true, activityEnabled = true } = {}) {
+const dmGrants: DiscordGrant[] = [{ channelId: "20", mode: "all" }];
+async function fixture(t: TestContext, { writesEnabled = true, activityEnabled = true, channels = dmGrants } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "discord-runtime-"));
   const file = join(dir, "session.jsonl");
   const id = "a";
@@ -33,7 +34,7 @@ async function fixture(t: TestContext, { writesEnabled = true, activityEnabled =
   const verify = async () => ({ user: bot, application });
   await accounts.importToken("fixture", verify);
   const snapshot = await accounts.claimBinding(accounts.bindingSnapshot(bot.id), { sessionId: id, sessionFile: file }, {
-    operatorId: author.id, senderIds: [], channels: [{ channelId: "20", mode: "all" }], writesEnabled,
+    operatorId: author.id, senderIds: [], channels, writesEnabled,
     uploadsEnabled: false, activityEnabled,
   });
   const inbox = new Inbox(dir, id, file);
@@ -66,8 +67,12 @@ async function fixture(t: TestContext, { writesEnabled = true, activityEnabled =
       calls.push(method + " " + path);
       if (path.startsWith("/interactions/")) { bodies.push(options.body); events.callback.resolve(); return; }
       if (path.startsWith("/webhooks/")) bodies.push(options.body);
+      if (path.endsWith("/threads")) {
+        assert.ok(Object.values((await inbox.peekState())!.replies).some(r => r.status === "publishing"));
+        bodies.push(options.body);
+      }
       if (path.endsWith("/messages")) {
-        assert.equal((await inbox.peekState())?.replies.call?.status, "publishing");
+        assert.ok(Object.values((await inbox.peekState())!.replies).some(r => r.status === "publishing"));
         await events.beforeSubmit();
         options.fence();
         bodies.push(JSON.parse(options.prepared!.bytes.toString()));
@@ -263,4 +268,152 @@ test("acknowledged button receives ephemeral failure when native access disappea
   assert.deepEqual(bodies[1], { type: 6 });
   assert.equal((bodies[2] as { flags: number }).flags, 64);
   assert.deepEqual(b.state!.messages, {});
+});
+
+const guildGrants: DiscordGrant[] = [{ channelId: "20", guildId: "90", mode: "addressed" }];
+const mention = { ...message, guild_id: "90", mentions: [bot] };
+const permissions = (...bits: bigint[]) => String(bits.reduce((all, bit) => all | (1n << bit), 0n));
+const full = permissions(10n, 11n, 15n, 16n, 35n, 38n);
+
+async function threadFixture(t: TestContext) {
+  const f = await fixture(t, { channels: guildGrants });
+  const thread = { id: "31", guild_id: "90", name: "Topic", type: 11, parent_id: "20", owner_id: bot.id,
+    thread_metadata: { archived: false, locked: false } };
+  const native = {
+    opened: undefined as typeof thread | undefined, permissions: full,
+    create: async () => { native.opened = thread; return thread as unknown; },
+    post: async (id: string): Promise<unknown> => ({ id, channel_id: "31", guild_id: "90", author: bot,
+      message_reference: (f.bodies.at(-1) as { message_reference?: unknown }).message_reference }),
+  };
+  let posted = 100;
+  f.events.request = async path => {
+    if (path === "/channels/20") return { id: "20", guild_id: "90", type: 0, name: "chat" };
+    if (path === "/channels/31") {
+      if (!native.opened) throw new DiscordError(false, 404);
+      return native.opened;
+    }
+    if (path.endsWith("/permissions/member/10")) return { permissions: native.permissions };
+    if (path === "/channels/20/messages/31/threads") return native.create();
+    if (path === "/channels/31/messages") return native.post(String(++posted));
+    throw new Error("Unexpected " + path);
+  };
+  const admit = async (d: unknown, s: number) => {
+    f.events.wake = deferred<void>();
+    f.dispatch("MESSAGE_CREATE", d, s);
+    await f.events.wake.promise;
+  };
+  const send = (id: string, destination: string, extra: { thread?: { name: string }; buttons?: string[][] } = {}) =>
+    f.runtime.publish(replyTransaction(f.b.coordinator, f.b.ctx, id, "discord"), f.b.ctx, id, { destination, body: "Answer", ...extra });
+  const open = (id: string) => send(id, "discord:10:20:31", { thread: { name: "Topic" } });
+  const writes = () => f.calls.filter(c => c.startsWith("POST "));
+  await admit(mention, 1);
+  return { ...f, native, thread, admit, send, open, writes };
+}
+
+test("starts a thread on the request, posts inside it, and keeps the conversation there", async t => {
+  const { b, inbox, events, bodies, dispatch, admit, send, writes } = await threadFixture(t);
+  assert.equal((await send("early", "discord:10:31")).structuredContent.status, "failed");
+
+  const first = await send("open", "discord:10:20:31", { thread: { name: "Topic" }, buttons: [["Yes"]] });
+  assert.deepEqual(first.structuredContent, { status: "published", reference: "discord:10:31:101", registered: true, thread: "discord:10:31" });
+  assert.match(first.content[0].text, /Thread: discord:10:31/);
+  assert.deepEqual(writes(), ["POST /channels/20/messages/31/threads", "POST /channels/31/messages"]);
+  assert.deepEqual(bodies[0], { name: "Topic" });
+  assert.equal((bodies[1] as { message_reference?: unknown }).message_reference, undefined);
+  assert.equal((await send("open", "discord:10:20:31", { thread: { name: "Topic" }, buttons: [["Yes"]] })).structuredContent.status, "published");
+  assert.equal(writes().length, 2);
+
+  assert.equal((await send("update", "discord:10:31")).structuredContent.status, "published");
+  assert.equal((await send("reply", "discord:10:31:101")).structuredContent.status, "published");
+
+  const reply = b.state!.replies.open;
+  assert.ok(reply.provider === "discord" && reply.status === "published");
+  events.wake = deferred<void>();
+  dispatch("INTERACTION_CREATE", { type: 3, id: "51", application_id: "11", channel_id: "31", guild_id: "90", member: { user: author },
+    token: secrets, message: { id: "101", channel_id: "31", author: bot }, authorizing_integration_owners: { 0: "90" },
+    data: { component_type: 2, custom_id: discordButtonId(reply, 0, 0) } }, 2);
+  await events.wake.promise;
+
+  const inThread = { ...mention, channel_id: "31", mentions: [] };
+  dispatch("MESSAGE_CREATE", { ...inThread, id: "61", content: "unaddressed chatter" }, 3);
+  await admit({ ...inThread, id: "62", type: 19, message_reference: { message_id: "101", channel_id: "31", guild_id: "90" },
+    referenced_message: { id: "101", channel_id: "31", author: bot, content: "Answer", attachments: [] } }, 4);
+  await admit({ ...inThread, id: "63", mentions: [bot] }, 5);
+  const state = (await inbox.peekState())!;
+  assert.deepEqual(Object.keys(state.messages).sort(), ["31", "62", "63"].map(id => "discord:10:message:" + id)
+    .concat("discord:10:interaction:51").sort());
+  const source = state.messages["discord:10:message:62"].source;
+  assert.ok(source.provider === "discord" && source.publicParentId === "20");
+
+  assert.ok(resolveDiscordDestination(state, "discord:10:31"));
+  const revoked = { ...state, discord: { ...state.discord!, config: { ...state.discord!.config, channels: [] } } };
+  for (const destination of ["discord:10:31", "discord:10:31:101", "discord:10:31:62"]) {
+    assert.equal(resolveDiscordDestination(revoked, destination), undefined);
+  }
+});
+
+test("thread refusals write nothing to Discord", async t => {
+  const { native, thread, send, open, writes, inbox } = await threadFixture(t);
+  for (const destination of ["discord:10:20", "discord:10:20:99", "discord:10:21:31"]) {
+    assert.equal((await send(destination, destination, { thread: { name: "Topic" } })).structuredContent.status, "failed");
+  }
+  native.permissions = permissions(10n, 11n, 15n, 16n, 38n);
+  const unpermitted = await open("unpermitted");
+  assert.match(unpermitted.content[0].text, /Create Public Threads/);
+  native.permissions = full;
+  native.opened = { ...thread, owner_id: author.id };
+  const foreign = await open("foreign");
+  assert.match(foreign.content[0].text, /already exists/);
+  assert.deepEqual(foreign.structuredContent, { status: "failed", reason: "destination_rejected" });
+  native.opened = { ...thread, thread_metadata: { archived: false, locked: true } };
+  assert.match((await open("locked")).content[0].text, /locked/);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual((await inbox.peekState())!.replies, {});
+});
+
+test("an existing thread owned by the bot is reused without creating another", async t => {
+  const { native, thread, open, writes } = await threadFixture(t);
+  native.opened = thread;
+  // Starting permission is irrelevant once the thread exists.
+  native.permissions = permissions(10n, 16n, 38n);
+  assert.equal((await open("resume")).structuredContent.status, "published");
+  assert.deepEqual(writes(), ["POST /channels/31/messages"]);
+});
+
+for (const uncertain of [false, true]) test("thread creation " + (uncertain ? "with a lost response" : "rejected by Discord") +
+  " posts nothing and is not resent", async t => {
+  const { native, open, send, writes, inbox } = await threadFixture(t);
+  native.create = async () => { throw new DiscordError(uncertain, uncertain ? undefined : 403); };
+  const result = await open("open");
+  assert.equal(result.structuredContent.status, uncertain ? "uncertain" : "failed");
+  assert.match(result.content[0].text, uncertain ? /may have been started; no message was posted/ : /No thread was started/);
+  assert.equal((await open("open")).structuredContent.status, uncertain ? "uncertain" : "failed");
+  assert.deepEqual(writes(), ["POST /channels/20/messages/31/threads"]);
+  assert.equal((await inbox.peekState())!.replies.open.status, uncertain ? "uncertain" : "failed");
+  assert.equal((await send("later", "discord:10:31")).structuredContent.status, "failed");
+});
+
+for (const uncertain of [false, true]) test("a " + (uncertain ? "lost" : "rejected") +
+  " post after thread creation is recoverable only by a deliberate new call", async t => {
+  const { native, open, send, writes } = await threadFixture(t);
+  const post = native.post;
+  native.post = async () => { throw new DiscordError(uncertain, uncertain ? undefined : 403); };
+  const result = await open("open");
+  assert.equal(result.structuredContent.status, uncertain ? "uncertain" : "failed");
+  assert.match(result.content[0].text, /The thread discord:10:31 exists/);
+  await open("open");
+  assert.deepEqual(writes(), ["POST /channels/20/messages/31/threads", "POST /channels/31/messages"]);
+  assert.equal((await send("direct", "discord:10:31")).structuredContent.status, "failed");
+  native.post = post;
+  assert.equal((await open("again")).structuredContent.status, "published");
+  assert.deepEqual(writes().slice(2), ["POST /channels/31/messages"]);
+  assert.equal((await send("update", "discord:10:31")).structuredContent.status, "published");
+});
+
+test("standalone thread authority requires Discord to still name the bot as owner", async t => {
+  const { native, thread, open, send, writes } = await threadFixture(t);
+  assert.equal((await open("open")).structuredContent.status, "published");
+  native.opened = { ...thread, owner_id: author.id };
+  assert.deepEqual((await send("update", "discord:10:31")).structuredContent, { status: "failed", reason: "destination_rejected" });
+  assert.equal(writes().length, 2);
 });

@@ -1,13 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sameAssignment } from "../core/bot-ownership.ts";
 import { prepareLocalFile, published, type ReplyTransaction, type AttachmentInput } from "../core/publication.ts";
-import { discordAccess } from "./access.ts";
+import { discordAccess, discordConversation, type DiscordAccess } from "./access.ts";
 import { discordConfig, type DiscordAccounts, type DiscordOperation, type DiscordSnapshot } from "./accounts.ts";
 import { normalizeDiscordMessage, prepareDiscordMessage, type DiscordIncomingFile } from "./content.ts";
 import { DiscordError, DiscordClient, type DiscordDispatch, type DiscordGateway } from "./discord.ts";
 import {
   authorizedDiscordIntent, discordReference, resolveDiscordDestination, discordButtonId, discordEventId, discordPublication,
-  isDiscordSnowflake, matchesDiscordDelivery, type DiscordReply, type DiscordAttachment, type DiscordConfig, type DiscordRecord, type DiscordSource,
+  isDiscordSnowflake, matchesDiscordDelivery, discordAcceptedIn, discordThreadAnchor, type DiscordReply, type DiscordAttachment, type DiscordConfig, type DiscordRecord, type DiscordSource,
 } from "./model.ts";
 import { discordVerify } from "./setup.ts";
 import { digest, fileArtifact, hasDiscord, isDiscordRecord, object, safeFileName, samePersistedValue, type ProviderState } from "../core/model.ts";
@@ -19,7 +19,7 @@ type Options = {
   changed(): void;
   client?: (token: string, botId: string) => Pick<DiscordClient, "request" | "gateway">;
 };
-type Publication = { destination: string; body?: string; attachment?: AttachmentInput; buttons?: string[][] };
+type Publication = { destination: string; body?: string; attachment?: AttachmentInput; buttons?: string[][]; thread?: { name: string } };
 type Candidate = {
   source: DiscordSource;
   body: string;
@@ -81,6 +81,22 @@ function candidate(event: DiscordDispatch, config: DiscordConfig, content: boole
     return { source: { ...base, kind: "interaction", guildId, target, senderId: user.id, senderBot: false,
       applicationId, interactionId: d.id, customId: data.custom_id }, body: row[j] };
   }
+}
+
+// Adds what the caller needs about the thread itself to the outcome of the post inside it.
+function threadOutcome(result: ReturnType<typeof published>, thread: string, exists: boolean, creating: boolean) {
+  const { structuredContent } = result;
+  const [{ text }] = result.content;
+  const report = (note: string) => ({ ...result, content: [{ type: "text" as const, text: note }] });
+  if (structuredContent.status === "published") {
+    return structuredContent.registered ? { ...report(text + ". Thread: " + thread + " (send further updates there)."),
+      structuredContent: { ...structuredContent, thread } } : result;
+  }
+  if (exists) return report(text + " The thread " + thread + " exists. To post in it, call bot_send again with the same destination and thread.");
+  if (!creating) return result;
+  return report(structuredContent.status === "uncertain" ?
+    "The thread may have been started; no message was posted. Check the channel. Calling again with thread reuses a thread this bot started." :
+    text + " No thread was started.");
 }
 
 // One instance per assignment and policy revision. A replacement always identifies
@@ -428,9 +444,14 @@ export class DiscordRuntime {
     const { b } = this;
     if (!this.live() || !this.#config.writesEnabled || !b.file || b.id !== ctx.sessionManager.getSessionId() ||
       b.file !== ctx.sessionManager.getSessionFile() || (params.attachment && !this.#config.uploadsEnabled)) return tx.reject("not_authorized");
-    const target = resolveDiscordDestination(b.state!, params.destination);
+    const { body = "", buttons, attachment, thread } = params;
+    const anchor = thread && discordThreadAnchor(b.state!, params.destination);
+    if (thread && !anchor) {
+      return tx.reject("destination_rejected", "thread needs the exact Reply reference of an accepted request from an authorized person in a server channel, outside any thread.");
+    }
+    // The thread takes the request message's ID, so the post's destination is known up front.
+    const target = anchor ? { botId: anchor.botId, channelId: anchor.messageId } : resolveDiscordDestination(b.state!, params.destination);
     if (!target) return tx.reject("destination_rejected");
-    const { body = "", buttons, attachment } = params;
     if (attachment?.presentation === "photo") return tx.reject("attachment_rejected", "Use Discord's native document attachment.");
     if (buttons && this.#operation!.identity.externalInteractions) {
       return tx.reject("invalid_request", "Clear the Discord application's Interactions Endpoint URL to receive Gateway buttons.");
@@ -438,12 +459,36 @@ export class DiscordRuntime {
     const signal = cancellation ? AbortSignal.any([this.#controller.signal, cancellation]) : this.#controller.signal;
     const authority = this.#authority(signal);
     const failure = () => cancellation?.aborted ? "cancelled" as const : "authority_changed" as const;
-    let access;
-    try { access = await this.#access(target.channelId, signal); }
-    catch { return tx.reject(signal.aborted || !this.live() ? failure() : "verification_failed"); }
-    if (!access?.canSend || (target.messageId && !access.canReadHistory) || ((attachment || body.length > 2000) && !access.canAttach)) {
+    const needsAttach = !!attachment || body.length > 2000;
+    let access: DiscordAccess | undefined;
+    let threadExists = false;
+    try {
+      access = await this.#access((anchor ?? target).channelId, signal);
+      if (anchor && access) {
+        const existing = await this.#access(anchor.messageId, signal).catch(error => {
+          if (error instanceof DiscordError && error.status === 404) return null;
+          throw error;
+        });
+        if (existing !== null) {
+          if (!existing?.ownThread || existing.publicParentId !== anchor.channelId) {
+            return tx.reject("destination_rejected", "A thread already exists on that message and is not verifiably this bot's. Nothing was sent. Reply without thread, or reply to a message received from that thread.");
+          }
+          if (!existing.canSend || (needsAttach && !existing.canAttach)) {
+            return tx.reject("destination_rejected", "Cannot post in the existing thread. Check that it is not locked, and Send Messages in Threads and Attach Files. Nothing was sent.");
+          }
+          threadExists = true;
+        } else if (!access.startThread || (needsAttach && !access.startThread.canAttach)) {
+          return tx.reject("destination_rejected", "Cannot start a thread there. It must be a text or announcement channel where the bot has Create Public Threads, Send Messages in Threads, Read Message History and, for files, Attach Files. Nothing was sent.");
+        }
+      }
+    } catch { return tx.reject(signal.aborted || !this.live() ? failure() : "verification_failed"); }
+    if (!access || (!anchor && (!access.canSend || (target.messageId && !access.canReadHistory) || (needsAttach && !access.canAttach)))) {
       return tx.reject("destination_rejected");
     }
+    // Standalone authority from a thread record also requires Discord to name this bot as its owner.
+    const config = this.#config;
+    if (!anchor && !access.ownThread && !config.channels.some(c => c.channelId === target.channelId) &&
+      !discordAcceptedIn(b.state!, target.channelId, config)) return tx.reject("destination_rejected");
     if (signal.aborted || !this.live()) return tx.reject(failure());
     let upload;
     try { if (attachment) upload = await prepareLocalFile(b, ctx, ctx.cwd, attachment.path, 20 * 1024 * 1024); }
@@ -458,9 +503,21 @@ export class DiscordRuntime {
       authority.fence();
       if (!authorizedDiscordIntent(b.state!, intent)) throw new DiscordError();
     };
+    let creating = false;
+    const outcome = (result: ReturnType<typeof published>) =>
+      anchor ? threadOutcome(result, discordReference(target), threadExists, creating) : result;
     const reserved = await tx.reserve(b, intent, check, failure, body, upload?.bytes);
-    if (reserved) return reserved;
-    return tx.submit(b, intent, () => b.coordinator.bound(b) && !b.blocked, check, async () => {
+    if (reserved) return outcome(reserved);
+    return outcome(await tx.submit(b, intent, () => b.coordinator.bound(b) && !b.blocked, check, async () => {
+      if (anchor && !threadExists) {
+        creating = true;
+        const opened = discordConversation(await this.#request("POST",
+          "/channels/" + anchor.channelId + "/messages/" + anchor.messageId + "/threads",
+          { signal, fence: check, body: { name: thread!.name } }));
+        if (opened?.channelId !== anchor.messageId || opened.parentId !== anchor.channelId || opened.guildId !== access.guildId ||
+          opened.ownerId !== target.botId) throw new DiscordError(true);
+        threadExists = true;
+      }
       const message = await this.#request("POST", "/channels/" + target.channelId + "/messages", { signal, fence: check, prepared });
       if (!object(message) || !isDiscordSnowflake(message.id) || message.id === target.messageId || message.channel_id !== target.channelId ||
         !object(message.author) || message.author.id !== target.botId || message.webhook_id !== undefined ||
@@ -474,6 +531,6 @@ export class DiscordRuntime {
       if (submitting && (!(error instanceof DiscordError) || error.uncertain)) return undefined;
       return !this.live() || signal.aborted ? failure() : "write_rejected";
     }, result => ({ ...intent, status: "published", publishedAt: new Date().toISOString(), result }),
-      (result, registered) => published(discordReference(result), registered));
+      (result, registered) => published(discordReference(result), registered)));
   }
 }

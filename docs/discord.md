@@ -35,7 +35,7 @@ Pi Fleet
 
 These are Discord labels, not machine registrations. A category grants no Pi authority. Each bot needs its own configuration for **#coordination**. Select one bot using Discord's mention picker to address it directly.
 
-Grant **View Channel** where needed. For replies and feedback check **Send Messages**, **Send Messages in Threads**, **Read Message History**, **Attach Files** and **Add Reactions** as applicable, including channel overrides. Installation alone does not authorize a conversation, and local settings cannot override Discord permissions.
+Grant **View Channel** where needed. For replies and feedback check **Send Messages**, **Send Messages in Threads**, **Read Message History**, **Attach Files** and **Add Reactions** as applicable, including channel overrides. [Starting a thread](#starting-threads) also needs **Create Public Threads**; an already installed bot needs it granted in Discord. Installation alone does not authorize a conversation, and local settings cannot override Discord permissions.
 
 - Text and announcement channels can carry messages. Forum and media channels organize posts; use the post's thread for messages.
 - Accessible public threads inherit their parent's mode. An explicit thread setting overrides it. Removing that setting restores inheritance, **not necessarily silence**.
@@ -77,13 +77,34 @@ Use [`bot_send`](behavior.md#publishing-messages) with an exact supplied destina
 | Purpose | Reference shape |
 | --- | --- |
 | Reply to a message | `discord:<bot-id>:<channel-id>:<message-id>` |
-| Send to an explicitly configured conversation | `discord:<bot-id>:<channel-id>` |
+| Send to an explicitly configured conversation or a thread the bot started | `discord:<bot-id>:<channel-id>` |
 
 A thread uses its own ID. Do not construct references from names or strip a message ID to infer standalone authority. A missing reply target does not fall back to a general channel post. Outgoing text suppresses automatic mention and reply pings.
 
+### Starting threads
+
+The agent can answer a server request in a new public thread, without anyone creating it or posting in it first:
+
+```js
+bot_send({
+  destination: "discord:<bot-id>:<channel-id>:<message-id>", // the request's exact Reply reference
+  thread: { name: "Failing tests" },
+  body: "Looking into the two failures now."
+})
+```
+
+- `destination` must be an accepted request from an authorized person in a server text or announcement channel, not one already in a thread, a DM, a peer bot message or the bot's own post. `name` is up to 100 characters.
+- The result's `thread` (`discord:<bot-id>:<thread-id>`) takes later updates, and `reference` identifies the first post. Buttons and files work as usual.
+- People's messages in the thread follow the parent channel's [reception mode](#who-can-reach-pi): in **Addressed only**, mention the bot or reply to its post.
+- Sending to the thread depends on the original request remaining authorized. Removing the parent channel or the requester's access revokes it. A new assignment, including a move to another session, needs a new message from the thread.
+- A thread the bot already started on that message is reused and keeps its name. A thread started by anyone else is left alone and nothing is sent.
+- Without **Create Public Threads**, nothing is created or sent. If the thread was created but the post failed, the result says so: calling again with the same `destination` and `thread` posts into it. Nothing retries automatically. After `uncertain`, check Discord first.
+
+Other providers have no `thread` field. A Slack reply reference already [starts or continues its thread](slack.md#slack-destinations), Telegram topics have their own [destinations and permissions](telegram.md#telegram-destinations), and GitHub replies follow the [conversation URL](github.md#github-destinations).
+
 ### Native limits
 
-- One publication, not a sequence of posts. Up to 2,000 UTF-16 code units go inline. Longer responses use a short notice and the complete UTF-8 Markdown file. This requires native attachment permission but does not grant local file access.
+- One publication, not a sequence of posts (plus the thread itself when `thread` starts one). Up to 2,000 UTF-16 code units go inline. Longer responses use a short notice and the complete UTF-8 Markdown file. This requires native attachment permission but does not grant local file access.
 - One authorized local file can accompany the body as a document, not a photo. Pi Bots limits each file to 20 MiB and the encoded request, including generated Markdown and multipart overhead, to 25 MiB. Discord may enforce lower limits. Files are not silently dropped to make a post fit.
 - Up to five rows of five buttons, with labels up to 80 characters each.
 

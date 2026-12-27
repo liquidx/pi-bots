@@ -22,6 +22,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0043: Session-switch continuity](0043-session-switch-continuity.md) | How do bots follow deliberate in-process /new, /resume and /fork without moving history? |
 | [0045: Operator-managed bot account storage permissions](0045-bot-account-storage-trust.md) | Who controls access to shared bot credentials at rest: the operator's profile, not registry UID/mode admission? |
 | [0046: GitHub registration and ownership](0046-github-registration-and-ownership.md) | How are saved GitHub identities assigned, switched and recovered? |
+| [0047: Discord threads on requests](0047-discord-threads-on-requests.md) | How can a reply start a thread without widening authority or persisted state? |
 
 <a name="superseded"></a>
 

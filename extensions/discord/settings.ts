@@ -36,7 +36,7 @@ const listLabel = (bot: DiscordAccount, peers: readonly DiscordAccount[]) => {
 };
 const modeLabel = (mode: DiscordGrant["mode"]) => mode === "all" ? "Entire conversation" : "Addressed only";
 const contentWarning = "Message Content unavailable. Expect DMs and explicit mentions, not full conversations.";
-const installPermissions = [6n, 10n, 11n, 15n, 16n, 38n].reduce((bits, bit) => bits | (1n << bit), 0n);
+const installPermissions = [6n, 10n, 11n, 15n, 16n, 35n, 38n].reduce((bits, bit) => bits | (1n << bit), 0n);
 
 export async function discordSettings(select: typeof selectSettingsAction, b: SessionRuntime, signal: AbortSignal, controls: DiscordControls) {
   const { ctx, coordinator } = b;

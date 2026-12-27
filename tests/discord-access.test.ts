@@ -91,3 +91,15 @@ test("only a direct, single-recipient DM grant qualifies", async () => {
     assert.equal(await check({ ...dm, ...change }), undefined);
   }
 });
+
+test("starting a public thread needs a text or announcement channel and its own permissions", async () => {
+  const create = 1n << 35n;
+  assert.deepEqual((await access(view | history | create | post | attach, "20"))?.startThread, { canAttach: true });
+  assert.deepEqual((await access(view | history | create | post, "20"))?.startThread, { canAttach: false });
+  for (const missing of [view | history | create, view | history | post, view | create | post]) {
+    assert.equal((await access(missing, "20"))?.startThread, undefined);
+  }
+  assert.equal((await access(view | history | create | post, "30"))?.startThread, undefined);
+  const owned = await access(view | post, "30", [parent], { "/channels/30": { ...thread, owner_id: "50" } });
+  assert.equal(owned?.ownThread, true);
+});

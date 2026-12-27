@@ -412,6 +412,14 @@ test("Discord reopens under the first transcript owner and confirms durable inpu
     assert.deepEqual(result.structuredContent, { status: "uncertain" });
   }
   assert.equal(writes.filter(w => w === "POST /channels/201/messages").length, 1);
+  for (const thread of [{ name: " " }, { name: "line\nbreak" }, { name: "x".repeat(101) }, {}, undefined]) {
+    assert.deepEqual((await s.execute({ destination: "discord:101:201:301", body: "Topic", thread })).structuredContent,
+      { status: "failed", reason: "invalid_request" });
+  }
+  // A direct message cannot anchor a thread.
+  assert.deepEqual((await s.execute({ destination: "discord:101:201:301", body: "Topic", thread: { name: "Topic" } })).structuredContent,
+    { status: "failed", reason: "destination_rejected" });
+  assert.ok(!writes.some(w => w.endsWith("/threads")));
   assert.ok(!writes.some(w => w.endsWith("/typing")));
   await s.settled();
   await s.command("bot-stop");
@@ -3254,6 +3262,9 @@ test("bot_send uses exact direct and nested keys, saves intent before mutation, 
     { status: "failed", reason: "invalid_request" });
   const invalidButtons = await s.execute({ ...valid, buttons: [["One"]] });
   assert.deepEqual(invalidButtons.structuredContent, { status: "failed", reason: "invalid_request" });
+  const githubThread = await s.execute({ ...valid, thread: { name: "Topic" } });
+  assert.deepEqual(githubThread.structuredContent, { status: "failed", reason: "invalid_request" });
+  assert.match((githubThread.content[0] as { text: string }).text, /only for Discord/);
   assert.equal(calls, 0);
   const first = s.reply("parent/0");
   try {
